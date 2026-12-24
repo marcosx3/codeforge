@@ -21,7 +21,6 @@ type PlanStep struct {
 	Description string `json:"description"`
 	Order       int    `json:"order"`
 }
-
 type TaskStatus string
 
 const (

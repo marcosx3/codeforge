@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 
 	"github.com/marcosx3/codeforge/internal/domain"
 	"github.com/marcosx3/codeforge/internal/llm"
@@ -25,52 +26,64 @@ func (p *PlannerAgent) Name() string {
 
 func (p *PlannerAgent) Execute(
 	ctx context.Context,
-	task domain.Task,
+	input AgentInput,
 ) (AgentOutput, error) {
 
 	instructions := `
-Você é um arquiteto de software experiente.
+	Você é um agente Planner de um sistema chamado CodeForge.
 
-Sua responsabilidade é analisar requisitos e criar planos
-de implementação para projetos de software.
+	Sua única tarefa é criar um plano de implementação.
 
-Analise a tarefa recebida e produza um plano objetivo.
+	IMPORTANTE:
+	Sua resposta DEVE conter exatamente estes campos JSON:
+	- summary: string
+	- steps: array de objetos
+	- files_to_inspect: array de strings
+	- risks: array de strings
 
-Regras:
-- Não implemente o código.
-- Divida o trabalho em etapas pequenas.
-- Considere arquitetura e boas práticas.
-- Identifique arquivos que precisam ser inspecionados.
-- Identifique possíveis riscos técnicos.
-- Não invente arquivos existentes.
-- Se não conhecer a estrutura do projeto, deixe isso claro.
+	Cada objeto de steps DEVE conter:
+	- title: string
+	- description: string
+	- order: integer
 
-Retorne exclusivamente um JSON válido com esta estrutura:
+	REGRAS:
+	- Não use campos em português.
+	- Não altere os nomes dos campos.
+	- Não adicione campos diferentes.
+	- Não implemente código.
+	- Não invente arquivos existentes.
+	- Se não conhecer os arquivos do projeto, use uma lista vazia.
+	- Retorne somente JSON válido.
+	- Não utilize Markdown.
 
-{
-  "summary": "Resumo da implementação",
+	EXEMPLO OBRIGATÓRIO DO FORMATO:
+
+	{
+  "summary": "Implementar autenticação JWT",
   "steps": [
     {
-      "title": "Título",
-      "description": "Descrição",
+      "title": "Criar middleware",
+      "description": "Implementar middleware de autenticação",
       "order": 1
     }
   ],
   "files_to_inspect": [],
-  "risks": []
-}
-`
+  "risks": [
+    "Chave secreta mal configurada"
+  ]
+	}
+	`
 
-	input := fmt.Sprintf(
+	taskDescription := fmt.Sprintf(
 		"Título: %s\nDescrição: %s",
-		task.Title,
-		task.Description,
+		input.Task.Title,
+		input.Task.Description,
 	)
 
 	response, err := p.client.Generate(
 		ctx,
 		instructions,
-		input,
+		taskDescription,
 	)
 	if err != nil {
 		return AgentOutput{}, fmt.Errorf(
@@ -79,21 +92,27 @@ Retorne exclusivamente um JSON válido com esta estrutura:
 		)
 	}
 
+	rawJSON := extractJSON(response)
+
 	var plan domain.ImplementationPlan
 
-	if err := json.Unmarshal(
-		[]byte(response),
-		&plan,
-	); err != nil {
+	if err := json.Unmarshal([]byte(rawJSON), &plan); err != nil {
 		return AgentOutput{}, fmt.Errorf(
-			"planner returned invalid JSON: %w",
+			"planner returned invalid JSON: %w (response: %q)",
 			err,
+			response,
 		)
 	}
 
-	if plan.Summary == "" || len(plan.Steps) == 0 {
+	if strings.TrimSpace(plan.Summary) == "" {
 		return AgentOutput{}, fmt.Errorf(
-			"planner returned an incomplete plan",
+			"planner returned an empty summary",
+		)
+	}
+
+	if len(plan.Steps) == 0 {
+		return AgentOutput{}, fmt.Errorf(
+			"planner returned no implementation steps",
 		)
 	}
 
@@ -103,4 +122,26 @@ Retorne exclusivamente um JSON válido com esta estrutura:
 		Status:    "success",
 		Plan:      &plan,
 	}, nil
+}
+
+func extractJSON(raw string) string {
+	s := strings.TrimSpace(raw)
+
+	if strings.HasPrefix(s, "```") {
+		if idx := strings.Index(s, "\n"); idx != -1 {
+			s = s[idx+1:]
+		}
+		if end := strings.LastIndex(s, "```"); end != -1 {
+			s = s[:end]
+		}
+		s = strings.TrimSpace(s)
+	}
+
+	start := strings.Index(s, "{")
+	end := strings.LastIndex(s, "}")
+	if start != -1 && end != -1 && end >= start {
+		return s[start : end+1]
+	}
+
+	return s
 }

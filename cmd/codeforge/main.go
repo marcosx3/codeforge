@@ -41,7 +41,11 @@ func main() {
 	)
 	defer cancel()
 
-	output, err := planner.Execute(ctx, task)
+	input := agent.AgentInput{
+		Task: task,
+	}
+
+	output, err := planner.Execute(ctx, input)
 	if err != nil {
 		log.Fatal(err)
 	}
