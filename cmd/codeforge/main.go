@@ -5,133 +5,140 @@ import (
 	"fmt"
 	"log"
 	"os"
-	"strings"
 	"time"
 
 	"github.com/marcosx3/codeforge/internal/agent"
 	"github.com/marcosx3/codeforge/internal/domain"
 	"github.com/marcosx3/codeforge/internal/llm"
 	"github.com/marcosx3/codeforge/internal/orchestrator"
+	"github.com/marcosx3/codeforge/internal/workspace"
 )
 
 func main() {
-	// 1. Configuração do modelo
 	model := os.Getenv("OLLAMA_MODEL")
 
 	if model == "" {
 		model = "qwen2.5-coder:3b"
 	}
 
-	// 2. Inicialização do cliente LLM
+	log.Printf("Modelo LLM: %s", model)
+
+	// Cliente LLM.
 	client := llm.NewOllamaClient(model)
 
-	// 3. Inicialização dos agentes
+	// Agentes.
 	planner := agent.NewPlannerAgent(client)
 	developer := agent.NewDeveloperAgent(client)
 	reviewer := agent.NewReviewerAgent(client)
 
-	// 4. Inicialização do Orchestrator
-	flow := orchestrator.NewOrchestrator(
+	// Factory responsável por criar workspaces.
+	workspaceFactory, err := workspace.NewLocalWorkspaceFactory(
+		"./workspaces",
+	)
+	if err != nil {
+		log.Fatalf("Erro ao criar workspace factory: %v", err)
+	}
+
+	// Orchestrator com Workspace habilitado.
+	flow := orchestrator.NewOrchestratorWithWorkspace(
 		planner,
 		developer,
 		reviewer,
+		log.Default(),
+		workspaceFactory,
 	)
 
-	// 5. Definição da tarefa
+	// Tarefa de exemplo.
 	task := domain.Task{
-		ID:          "task-001",
-		Title:       "Implementar autenticação JWT",
-		Description: "Criar autenticação JWT em uma API Go, incluindo geração e validação de tokens e testes.",
-		Status:      domain.TaskPending,
-		CreatedAt:   time.Now(),
+		Title: "Implementar autenticação JWT",
+		Description: `
+Implementar autenticação JWT em uma API Go.
+
+Requisitos:
+- Criar middleware de autenticação.
+- Validar tokens JWT.
+- Proteger rotas privadas.
+- Retornar HTTP 401 para tokens inválidos.
+- Criar testes para os cenários principais.
+`,
+		Status:    domain.TaskPending,
+		CreatedAt: time.Now().UTC(),
 	}
 
-	// 6. Contexto com timeout
+	// Timeout máximo do workflow.
 	ctx, cancel := context.WithTimeout(
 		context.Background(),
 		10*time.Minute,
 	)
 	defer cancel()
 
-	// 7. Apresentação inicial
-	printHeader("CODEFORGE")
+	fmt.Println()
+	fmt.Println("================================")
+	fmt.Println("          CODEFORGE")
+	fmt.Println("================================")
+	fmt.Println()
 
-	fmt.Println("Modelo:", model)
-	fmt.Println("Tarefa:", task.Title)
-	fmt.Println("\nIniciando workflow...")
-
-	// 8. Execução do workflow
 	result, err := flow.Run(ctx, task)
 	if err != nil {
-		log.Fatalf("Workflow failed: %v", err)
+		log.Printf("Erro durante o workflow: %v", err)
 	}
 
-	// 9. Resultado final
-	printHeader("RESULTADO FINAL")
+	fmt.Println()
+	fmt.Println("========== RESULTADO ==========")
 
+	fmt.Printf("Workflow ID: %s\n", result.Workflow.ID)
+	fmt.Printf("Status: %s\n", result.Workflow.Status)
 	fmt.Printf("Tentativas: %d\n", result.Attempts)
-	fmt.Printf("Aprovado: %t\n", result.Approved)
+	fmt.Printf("Aprovado pelo Reviewer: %t\n", result.Approved)
 
-	if result.Approved {
-		fmt.Println("Status: Aprovado")
-	} else {
-		fmt.Println("Status: Necessita revisão humana")
+	if result.WorkspacePath != "" {
+		fmt.Printf("Workspace: %s\n", result.WorkspacePath)
 	}
 
-	// 10. Histórico das tentativas
-	printHeader("HISTÓRICO DO WORKFLOW")
+	if result.Plan != nil {
+		fmt.Printf("\nPlano: %s\n", result.Plan.Summary)
+	}
 
-	for _, attempt := range result.History {
-		fmt.Printf(
-			"\n========== TENTATIVA %d/3 ==========\n",
-			attempt.Number,
-		)
+	if result.Review != nil {
+		fmt.Printf("\nResumo da revisão: %s\n", result.Review.Summary)
 
-		fmt.Printf("Arquivos gerados: %d\n", attempt.FilesCount)
-		fmt.Printf("Aprovado: %t\n", attempt.Approved)
-
-		fmt.Println("\nResumo:")
-		fmt.Println(attempt.Summary)
-
-		// Problemas encontrados
-		if len(attempt.Findings) > 0 {
+		if len(result.Review.Findings) > 0 {
 			fmt.Println("\nProblemas encontrados:")
 
-			for _, finding := range attempt.Findings {
+			for _, finding := range result.Review.Findings {
 				fmt.Printf("- %s\n", finding)
 			}
-		} else {
-			fmt.Println("\nNenhum problema reportado.")
-		}
-
-		// Alterações nos arquivos
-		fmt.Println("\nAlterações nos arquivos:")
-
-		if len(attempt.Changes) == 0 {
-			fmt.Println("Nenhuma alteração registrada.")
-		}
-
-		for _, change := range attempt.Changes {
-			fmt.Printf(
-				"[%s] %s\n",
-				strings.ToUpper(change.Status),
-				change.Path,
-			)
 		}
 	}
 
-	// 11. Arquivos da última implementação
-	printHeader("ARQUIVOS FINAIS")
+	fmt.Printf("\nArquivos gerados: %d\n", len(result.Files))
 
 	for _, file := range result.Files {
 		fmt.Printf("- %s\n", file.Path)
 	}
 
-	fmt.Println("\nWorkflow finalizado.")
-}
+	if len(result.History) > 0 {
+		fmt.Println("\n========== HISTÓRICO ==========")
 
-func printHeader(title string) {
-	fmt.Println("\n===================================")
-	fmt.Printf("          %s\n", title)
-	fmt.Println("===================================")
+		for _, attempt := range result.History {
+			fmt.Printf(
+				"\nTentativa %d | Aprovada: %t | Arquivos: %d\n",
+				attempt.Number,
+				attempt.Approved,
+				attempt.FilesCount,
+			)
+
+			for _, change := range attempt.Changes {
+				fmt.Printf(
+					"  [%s] %s\n",
+					change.Status,
+					change.Path,
+				)
+			}
+		}
+	}
+
+	if result.Workflow.Status == domain.WorkflowAwaitingApproval {
+		fmt.Println("\nA implementação está aguardando aprovação humana.")
+	}
 }
