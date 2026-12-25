@@ -5,9 +5,16 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"time"
+)
+
+const (
+	defaultOllamaURL      = "http://localhost:11434"
+	defaultRequestTimeout = 10 * time.Minute
+	maxErrorBodySize      = 8 * 1024
 )
 
 type OllamaClient struct {
@@ -19,9 +26,9 @@ type OllamaClient struct {
 func NewOllamaClient(model string) *OllamaClient {
 	return &OllamaClient{
 		model:   model,
-		baseURL: "http://localhost:11434",
+		baseURL: defaultOllamaURL,
 		httpClient: &http.Client{
-			Timeout: 3 * time.Minute,
+			Timeout: defaultRequestTimeout,
 		},
 	}
 }
@@ -52,16 +59,35 @@ func (c *OllamaClient) Generate(
 	instructions string,
 	input string,
 ) (string, error) {
+	if c == nil {
+		return "", fmt.Errorf("Ollama client is nil")
+	}
+
+	if c.httpClient == nil {
+		return "", fmt.Errorf("Ollama HTTP client is not configured")
+	}
+
+	if strings.TrimSpace(c.model) == "" {
+		return "", fmt.Errorf("Ollama model is empty")
+	}
 
 	payload := ollamaRequest{
 		Model: c.model,
 		Messages: []ollamaMessage{
-			{Role: "system", Content: instructions},
-			{Role: "user", Content: input},
+			{
+				Role:    "system",
+				Content: instructions,
+			},
+			{
+				Role:    "user",
+				Content: input,
+			},
 		},
-		Stream:  false,
-		Format:  "json",
-		Options: ollamaOptions{NumCtx: 4096},
+		Stream: false,
+		Format: "json",
+		Options: ollamaOptions{
+			NumCtx: 4096,
+		},
 	}
 
 	body, err := json.Marshal(payload)
@@ -83,21 +109,47 @@ func (c *OllamaClient) Generate(
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
+		if ctx.Err() != nil {
+			return "", fmt.Errorf(
+				"Ollama request canceled or deadline exceeded: %w",
+				ctx.Err(),
+			)
+		}
+
 		return "", fmt.Errorf("send request to Ollama: %w", err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		errorBody, readErr := io.ReadAll(
+			io.LimitReader(resp.Body, maxErrorBodySize),
+		)
+
+		if readErr != nil {
+			return "", fmt.Errorf(
+				"Ollama returned status %s; failed to read error body: %w",
+				resp.Status,
+				readErr,
+			)
+		}
+
+		details := strings.TrimSpace(string(errorBody))
+
+		if details == "" {
+			details = "no error details provided"
+		}
+
 		return "", fmt.Errorf(
-			"Ollama returned status: %s",
+			"Ollama returned HTTP %s: %s",
 			resp.Status,
+			details,
 		)
 	}
 
 	var result ollamaResponse
 
 	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
-		return "", fmt.Errorf("decode response: %w", err)
+		return "", fmt.Errorf("decode Ollama response: %w", err)
 	}
 
 	content := strings.TrimSpace(result.Message.Content)
