@@ -31,6 +31,7 @@ type AttemptResult struct {
 	Summary    string
 	Changes    []FileChange
 }
+
 type Result struct {
 	Plan     *domain.ImplementationPlan
 	Files    []domain.GeneratedFile

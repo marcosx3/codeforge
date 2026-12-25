@@ -1,0 +1,648 @@
+package orchestrator
+
+import (
+	"context"
+	"errors"
+	"testing"
+
+	"github.com/marcosx3/codeforge/internal/agent"
+	"github.com/marcosx3/codeforge/internal/domain"
+)
+
+// fakeAgent simula o comportamento de um agente sem chamar o LLM.
+type fakeAgent struct {
+	name    string
+	outputs []agent.AgentOutput
+	err     error
+	calls   int
+	inputs  []agent.AgentInput
+}
+
+func (f *fakeAgent) Name() string {
+	return f.name
+}
+
+func (f *fakeAgent) Execute(
+	ctx context.Context,
+	input agent.AgentInput,
+) (agent.AgentOutput, error) {
+	f.calls++
+	f.inputs = append(f.inputs, input)
+
+	if err := ctx.Err(); err != nil {
+		return agent.AgentOutput{}, err
+	}
+
+	if f.err != nil {
+		return agent.AgentOutput{}, f.err
+	}
+
+	index := f.calls - 1
+
+	if index >= len(f.outputs) {
+		return agent.AgentOutput{}, errors.New("no fake output configured")
+	}
+
+	return f.outputs[index], nil
+}
+
+// validPlan retorna um plano válido para os testes.
+func validPlan() agent.AgentOutput {
+	return agent.AgentOutput{
+		AgentName: "planner",
+		Status:    "success",
+		Content:   "Plano de implementação",
+		Plan: &domain.ImplementationPlan{
+			Summary: "Implementar autenticação JWT",
+			Steps: []domain.PlanStep{
+				{
+					Title:       "Criar middleware",
+					Description: "Implementar validação JWT",
+					Order:       1,
+				},
+			},
+		},
+	}
+}
+
+// generatedFiles retorna arquivos simulados.
+func generatedFiles() []domain.GeneratedFile {
+	return []domain.GeneratedFile{
+		{
+			Path:    "internal/auth/jwt.go",
+			Content: "package auth\n\nfunc ValidateToken() bool { return true }\n",
+		},
+		{
+			Path:    "internal/api/api.go",
+			Content: "package api\n",
+		},
+	}
+}
+
+// newSuccessfulOrchestrator cria um Orchestrator com agentes bem-sucedidos.
+func newSuccessfulOrchestrator() *Orchestrator {
+	planner := &fakeAgent{
+		name:    "planner",
+		outputs: []agent.AgentOutput{validPlan()},
+	}
+
+	developer := &fakeAgent{
+		name: "developer",
+		outputs: []agent.AgentOutput{
+			{
+				AgentName: "developer",
+				Status:    "success",
+				Content:   "Implementação concluída",
+				Files:     generatedFiles(),
+			},
+		},
+	}
+
+	reviewer := &fakeAgent{
+		name: "reviewer",
+		outputs: []agent.AgentOutput{
+			{
+				AgentName: "reviewer",
+				Status:    "success",
+				Content:   "Implementação aprovada",
+				Review: &agent.ReviewResult{
+					Approved: true,
+					Summary:  "Código aprovado",
+					Findings: []string{},
+				},
+			},
+		},
+	}
+
+	return NewOrchestrator(planner, developer, reviewer)
+}
+
+// -----------------------------------------------------------------------------
+// Testes de sucesso
+// -----------------------------------------------------------------------------
+
+func TestOrchestratorApprovedOnFirstAttempt(t *testing.T) {
+	orchestrator := newSuccessfulOrchestrator()
+
+	result, err := orchestrator.Run(
+		context.Background(),
+		domain.Task{
+			Title:       "Implementar autenticação JWT",
+			Description: "Adicionar autenticação JWT na API",
+		},
+	)
+
+	if err != nil {
+		t.Fatalf("expected no error, got %v", err)
+	}
+
+	if !result.Approved {
+		t.Fatal("expected implementation to be approved")
+	}
+
+	if result.Attempts != 1 {
+		t.Fatalf("expected 1 attempt, got %d", result.Attempts)
+	}
+
+	if len(result.Files) == 0 {
+		t.Fatal("expected generated files")
+	}
+
+	if len(result.History) != 1 {
+		t.Fatalf("expected 1 history entry, got %d", len(result.History))
+	}
+}
+
+func TestOrchestratorApprovedOnSecondAttempt(t *testing.T) {
+	planner := &fakeAgent{
+		name:    "planner",
+		outputs: []agent.AgentOutput{validPlan()},
+	}
+
+	developer := &fakeAgent{
+		name: "developer",
+		outputs: []agent.AgentOutput{
+			{
+				AgentName: "developer",
+				Status:    "success",
+				Files:     generatedFiles(),
+			},
+			{
+				AgentName: "developer",
+				Status:    "success",
+				Files:     generatedFiles(),
+			},
+		},
+	}
+
+	reviewer := &fakeAgent{
+		name: "reviewer",
+		outputs: []agent.AgentOutput{
+			{
+				AgentName: "reviewer",
+				Status:    "success",
+				Review: &agent.ReviewResult{
+					Approved: false,
+					Summary:  "Problemas encontrados",
+					Findings: []string{
+						"Falta tratamento de erros",
+					},
+				},
+			},
+			{
+				AgentName: "reviewer",
+				Status:    "success",
+				Review: &agent.ReviewResult{
+					Approved: true,
+					Summary:  "Problemas corrigidos",
+				},
+			},
+		},
+	}
+
+	orchestrator := NewOrchestrator(planner, developer, reviewer)
+
+	result, err := orchestrator.Run(
+		context.Background(),
+		domain.Task{Title: "Implementar autenticação"},
+	)
+
+	if err != nil {
+		t.Fatalf("expected no error, got %v", err)
+	}
+
+	if !result.Approved {
+		t.Fatal("expected implementation to be approved")
+	}
+
+	if result.Attempts != 2 {
+		t.Fatalf("expected 2 attempts, got %d", result.Attempts)
+	}
+
+	if developer.calls != 2 {
+		t.Fatalf("expected developer to be called twice, got %d", developer.calls)
+	}
+
+	if reviewer.calls != 2 {
+		t.Fatalf("expected reviewer to be called twice, got %d", reviewer.calls)
+	}
+
+	if len(result.History) != 2 {
+		t.Fatalf("expected 2 history entries, got %d", len(result.History))
+	}
+
+	// Verifica se o Developer recebeu os arquivos anteriores.
+	if len(developer.inputs[1].Files) == 0 {
+		t.Fatal("expected previous files to be sent to developer")
+	}
+
+	// Verifica se o Developer recebeu o feedback da primeira revisão.
+	if developer.inputs[1].Review == nil {
+		t.Fatal("expected previous review to be sent to developer")
+	}
+}
+
+func TestOrchestratorStopsAfterMaxAttempts(t *testing.T) {
+	planner := &fakeAgent{
+		name:    "planner",
+		outputs: []agent.AgentOutput{validPlan()},
+	}
+
+	developer := &fakeAgent{
+		name: "developer",
+		outputs: []agent.AgentOutput{
+			{AgentName: "developer", Status: "success", Files: generatedFiles()},
+			{AgentName: "developer", Status: "success", Files: generatedFiles()},
+			{AgentName: "developer", Status: "success", Files: generatedFiles()},
+		},
+	}
+
+	reviewer := &fakeAgent{
+		name: "reviewer",
+		outputs: []agent.AgentOutput{
+			{
+				AgentName: "reviewer",
+				Status:    "success",
+				Review: &agent.ReviewResult{
+					Approved: false,
+					Summary:  "Problemas encontrados",
+					Findings: []string{"Problema 1"},
+				},
+			},
+			{
+				AgentName: "reviewer",
+				Status:    "success",
+				Review: &agent.ReviewResult{
+					Approved: false,
+					Summary:  "Problemas encontrados",
+					Findings: []string{"Problema 2"},
+				},
+			},
+			{
+				AgentName: "reviewer",
+				Status:    "success",
+				Review: &agent.ReviewResult{
+					Approved: false,
+					Summary:  "Problemas encontrados",
+					Findings: []string{"Problema 3"},
+				},
+			},
+		},
+	}
+
+	orchestrator := NewOrchestrator(planner, developer, reviewer)
+
+	result, err := orchestrator.Run(
+		context.Background(),
+		domain.Task{Title: "Implementar autenticação"},
+	)
+
+	if err != nil {
+		t.Fatalf("expected no error, got %v", err)
+	}
+
+	if result.Approved {
+		t.Fatal("expected implementation not to be approved")
+	}
+
+	if result.Attempts != maxAttempts {
+		t.Fatalf("expected %d attempts, got %d", maxAttempts, result.Attempts)
+	}
+
+	if developer.calls != maxAttempts {
+		t.Fatalf("expected developer to be called %d times, got %d", maxAttempts, developer.calls)
+	}
+
+	if reviewer.calls != maxAttempts {
+		t.Fatalf("expected reviewer to be called %d times, got %d", maxAttempts, reviewer.calls)
+	}
+}
+
+func TestCompareFiles(t *testing.T) {
+	previous := []domain.GeneratedFile{
+		{
+			Path:    "created.go",
+			Content: "old content",
+		},
+		{
+			Path:    "removed.go",
+			Content: "to be removed",
+		},
+	}
+
+	current := []domain.GeneratedFile{
+		{
+			Path:    "created.go",
+			Content: "new content",
+		},
+		{
+			Path:    "new.go",
+			Content: "new file",
+		},
+	}
+
+	changes := compareFiles(previous, current)
+
+	if len(changes) != 3 {
+		t.Fatalf("expected 3 changes, got %d", len(changes))
+	}
+
+	expected := map[string]string{
+		"created.go": "modified",
+		"new.go":     "created",
+		"removed.go": "removed",
+	}
+
+	for _, change := range changes {
+		status, exists := expected[change.Path]
+
+		if !exists {
+			t.Errorf("unexpected file change: %s", change.Path)
+			continue
+		}
+
+		if change.Status != status {
+			t.Errorf(
+				"expected status %q for %s, got %q",
+				status,
+				change.Path,
+				change.Status,
+			)
+		}
+	}
+}
+
+// -----------------------------------------------------------------------------
+// Testes de falha
+// -----------------------------------------------------------------------------
+
+func TestOrchestratorPlannerError(t *testing.T) {
+	expectedErr := errors.New("planner failed")
+
+	planner := &fakeAgent{
+		name: "planner",
+		err:  expectedErr,
+	}
+
+	developer := &fakeAgent{name: "developer"}
+	reviewer := &fakeAgent{name: "reviewer"}
+
+	orchestrator := NewOrchestrator(planner, developer, reviewer)
+
+	_, err := orchestrator.Run(
+		context.Background(),
+		domain.Task{Title: "Test task"},
+	)
+
+	if !errors.Is(err, expectedErr) {
+		t.Fatalf("expected planner error, got %v", err)
+	}
+
+	if developer.calls != 0 {
+		t.Fatal("developer should not have been called")
+	}
+
+	if reviewer.calls != 0 {
+		t.Fatal("reviewer should not have been called")
+	}
+}
+
+func TestOrchestratorPlannerReturnsNilPlan(t *testing.T) {
+	planner := &fakeAgent{
+		name: "planner",
+		outputs: []agent.AgentOutput{
+			{
+				AgentName: "planner",
+				Status:    "success",
+				Content:   "Plano incompleto",
+				Plan:      nil,
+			},
+		},
+	}
+
+	developer := &fakeAgent{name: "developer"}
+	reviewer := &fakeAgent{name: "reviewer"}
+
+	orchestrator := NewOrchestrator(planner, developer, reviewer)
+
+	_, err := orchestrator.Run(
+		context.Background(),
+		domain.Task{Title: "Test task"},
+	)
+
+	if err == nil {
+		t.Fatal("expected error when planner returns nil plan")
+	}
+
+	if developer.calls != 0 {
+		t.Fatal("developer should not have been called")
+	}
+}
+
+func TestOrchestratorDeveloperError(t *testing.T) {
+	expectedErr := errors.New("developer failed")
+
+	planner := &fakeAgent{
+		name:    "planner",
+		outputs: []agent.AgentOutput{validPlan()},
+	}
+
+	developer := &fakeAgent{
+		name: "developer",
+		err:  expectedErr,
+	}
+
+	reviewer := &fakeAgent{name: "reviewer"}
+
+	orchestrator := NewOrchestrator(planner, developer, reviewer)
+
+	_, err := orchestrator.Run(
+		context.Background(),
+		domain.Task{Title: "Test task"},
+	)
+
+	if !errors.Is(err, expectedErr) {
+		t.Fatalf("expected developer error, got %v", err)
+	}
+
+	if reviewer.calls != 0 {
+		t.Fatal("reviewer should not have been called")
+	}
+}
+
+func TestOrchestratorDeveloperReturnsNoFiles(t *testing.T) {
+	planner := &fakeAgent{
+		name:    "planner",
+		outputs: []agent.AgentOutput{validPlan()},
+	}
+
+	developer := &fakeAgent{
+		name: "developer",
+		outputs: []agent.AgentOutput{
+			{
+				AgentName: "developer",
+				Status:    "success",
+				Files:     nil,
+			},
+		},
+	}
+
+	reviewer := &fakeAgent{name: "reviewer"}
+
+	orchestrator := NewOrchestrator(planner, developer, reviewer)
+
+	_, err := orchestrator.Run(
+		context.Background(),
+		domain.Task{Title: "Test task"},
+	)
+
+	if err == nil {
+		t.Fatal("expected error when developer returns no files")
+	}
+
+	if reviewer.calls != 0 {
+		t.Fatal("reviewer should not have been called")
+	}
+}
+
+func TestOrchestratorReviewerError(t *testing.T) {
+	expectedErr := errors.New("reviewer failed")
+
+	planner := &fakeAgent{
+		name:    "planner",
+		outputs: []agent.AgentOutput{validPlan()},
+	}
+
+	developer := &fakeAgent{
+		name: "developer",
+		outputs: []agent.AgentOutput{
+			{
+				AgentName: "developer",
+				Status:    "success",
+				Files:     generatedFiles(),
+			},
+		},
+	}
+
+	reviewer := &fakeAgent{
+		name: "reviewer",
+		err:  expectedErr,
+	}
+
+	orchestrator := NewOrchestrator(planner, developer, reviewer)
+
+	_, err := orchestrator.Run(
+		context.Background(),
+		domain.Task{Title: "Test task"},
+	)
+
+	if !errors.Is(err, expectedErr) {
+		t.Fatalf("expected reviewer error, got %v", err)
+	}
+}
+
+func TestOrchestratorReviewerReturnsNilReview(t *testing.T) {
+	planner := &fakeAgent{
+		name:    "planner",
+		outputs: []agent.AgentOutput{validPlan()},
+	}
+
+	developer := &fakeAgent{
+		name: "developer",
+		outputs: []agent.AgentOutput{
+			{
+				AgentName: "developer",
+				Status:    "success",
+				Files:     generatedFiles(),
+			},
+		},
+	}
+
+	reviewer := &fakeAgent{
+		name: "reviewer",
+		outputs: []agent.AgentOutput{
+			{
+				AgentName: "reviewer",
+				Status:    "success",
+				Review:    nil,
+			},
+		},
+	}
+
+	orchestrator := NewOrchestrator(planner, developer, reviewer)
+
+	_, err := orchestrator.Run(
+		context.Background(),
+		domain.Task{Title: "Test task"},
+	)
+
+	if err == nil {
+		t.Fatal("expected error when reviewer returns nil review")
+	}
+}
+
+func TestOrchestratorCanceledContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	planner := &fakeAgent{
+		name:    "planner",
+		outputs: []agent.AgentOutput{validPlan()},
+	}
+
+	developer := &fakeAgent{name: "developer"}
+	reviewer := &fakeAgent{name: "reviewer"}
+
+	orchestrator := NewOrchestrator(planner, developer, reviewer)
+
+	_, err := orchestrator.Run(
+		ctx,
+		domain.Task{Title: "Test task"},
+	)
+
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+
+	if planner.calls != 1 {
+		t.Fatalf("expected planner to receive context, got %d calls", planner.calls)
+	}
+
+	if developer.calls != 0 {
+		t.Fatal("developer should not have been called")
+	}
+}
+
+func TestOrchestratorMissingDependency(t *testing.T) {
+	planner := &fakeAgent{
+		name:    "planner",
+		outputs: []agent.AgentOutput{validPlan()},
+	}
+
+	developer := &fakeAgent{
+		name: "developer",
+		outputs: []agent.AgentOutput{
+			{
+				AgentName: "developer",
+				Status:    "success",
+				Files:     generatedFiles(),
+			},
+		},
+	}
+
+	// Reviewer ausente.
+	orchestrator := NewOrchestrator(planner, developer, nil)
+
+	_, err := orchestrator.Run(
+		context.Background(),
+		domain.Task{Title: "Test task"},
+	)
+
+	if err == nil {
+		t.Fatal("expected error when a dependency is missing")
+	}
+
+	if planner.calls != 0 {
+		t.Fatal("planner should not have been called")
+	}
+}
