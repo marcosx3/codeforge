@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"log"
 	"os"
@@ -16,49 +15,63 @@ import (
 
 func main() {
 	model := os.Getenv("OLLAMA_MODEL")
-
 	if model == "" {
 		model = "qwen2.5-coder:3b"
 	}
 
-	llmClient := llm.NewOllamaClient(model)
+	client := llm.NewOllamaClient(model)
 
-	planner := agent.NewPlannerAgent(llmClient)
+	// Inicializa os agentes
+	planner := agent.NewPlannerAgent(client)
+	developer := agent.NewDeveloperAgent(client)
+	reviewer := agent.NewReviewerAgent(client)
 
-	_ = orchestrator.NewOrchestrator(planner)
+	// Inicializa o orquestrador
+	flow := orchestrator.NewOrchestrator(
+		planner,
+		developer,
+		reviewer,
+	)
 
 	task := domain.Task{
 		ID:          "task-001",
 		Title:       "Implementar autenticação JWT",
-		Description: "Adicionar autenticação JWT na API Go, incluindo middleware, validação de tokens e testes.",
+		Description: "Criar autenticação JWT em uma API Go, incluindo geração e validação de tokens e testes.",
 		Status:      domain.TaskPending,
 		CreatedAt:   time.Now(),
 	}
 
 	ctx, cancel := context.WithTimeout(
 		context.Background(),
-		2*time.Minute,
+		10*time.Minute,
 	)
 	defer cancel()
 
-	input := agent.AgentInput{
-		Task: task,
-	}
+	fmt.Println("========== CODEFORGE ==========")
+	fmt.Println("Iniciando workflow...")
 
-	output, err := planner.Execute(ctx, input)
+	result, err := flow.Run(ctx, task)
 	if err != nil {
-		log.Fatal(err)
+		log.Fatalf("Workflow failed: %v", err)
 	}
 
-	result, err := json.MarshalIndent(
-		output.Plan,
-		"",
-		"  ",
-	)
-	if err != nil {
-		log.Fatal(err)
+	fmt.Println("\n========== RESULTADO ==========")
+	fmt.Printf("Tentativas: %d\n", result.Attempts)
+	fmt.Printf("Aprovado: %t\n", result.Approved)
+
+	if result.Review != nil {
+		fmt.Printf("\nResumo da revisão: %s\n", result.Review.Summary)
+
+		if len(result.Review.Findings) > 0 {
+			fmt.Println("\nProblemas encontrados:")
+			for _, finding := range result.Review.Findings {
+				fmt.Printf("- %s\n", finding)
+			}
+		}
 	}
 
-	fmt.Println("CodeForge - Planner")
-	fmt.Println(string(result))
+	fmt.Println("\nArquivos gerados:")
+	for _, file := range result.Files {
+		fmt.Printf("- %s\n", file.Path)
+	}
 }

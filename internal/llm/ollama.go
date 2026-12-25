@@ -30,6 +30,7 @@ type ollamaRequest struct {
 	Model    string          `json:"model"`
 	Messages []ollamaMessage `json:"messages"`
 	Stream   bool            `json:"stream"`
+	Format   string          `json:"format"`
 	Options  ollamaOptions   `json:"options"`
 }
 
@@ -55,19 +56,12 @@ func (c *OllamaClient) Generate(
 	payload := ollamaRequest{
 		Model: c.model,
 		Messages: []ollamaMessage{
-			{
-				Role:    "system",
-				Content: instructions,
-			},
-			{
-				Role:    "user",
-				Content: input,
-			},
+			{Role: "system", Content: instructions},
+			{Role: "user", Content: input},
 		},
-		Stream: false,
-		Options: ollamaOptions{
-			NumCtx: 4096,
-		},
+		Stream:  false,
+		Format:  "json",
+		Options: ollamaOptions{NumCtx: 4096},
 	}
 
 	body, err := json.Marshal(payload)

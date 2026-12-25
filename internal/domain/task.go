@@ -29,3 +29,9 @@ const (
 	TaskCompleted TaskStatus = "completed"
 	TaskFailed    TaskStatus = "failed"
 )
+
+// Essa estrutura representa um arquivo que o Developer deseja criar ou modificar.
+type GeneratedFile struct {
+	Path    string `json:"path"`
+	Content string `json:"content"`
+}

@@ -15,6 +15,7 @@ type AgentInput struct {
 	Task   domain.Task
 	Plan   *domain.ImplementationPlan
 	Code   string
+	Files  []domain.GeneratedFile
 	Review *ReviewResult
 }
 
@@ -25,10 +26,11 @@ type AgentOutput struct {
 
 	Plan   *domain.ImplementationPlan
 	Code   string
+	Files  []domain.GeneratedFile
 	Review *ReviewResult
 }
 type ReviewResult struct {
 	Approved bool     `json:"approved"`
-	Findings []string `json:"findings"`
 	Summary  string   `json:"summary"`
+	Findings []string `json:"findings"`
 }
