@@ -9,13 +9,14 @@ import (
 	"github.com/marcosx3/codeforge/internal/domain"
 )
 
-// fakeAgent simula o comportamento de um agente sem chamar o LLM.
+// fakeAgent simula um agente sem precisar chamar o Ollama.
 type fakeAgent struct {
-	name    string
-	outputs []agent.AgentOutput
-	err     error
-	calls   int
-	inputs  []agent.AgentInput
+	name         string
+	outputs      []agent.AgentOutput
+	err          error
+	calls        int
+	inputs       []agent.AgentInput
+	afterExecute func()
 }
 
 func (f *fakeAgent) Name() string {
@@ -43,7 +44,13 @@ func (f *fakeAgent) Execute(
 		return agent.AgentOutput{}, errors.New("no fake output configured")
 	}
 
-	return f.outputs[index], nil
+	output := f.outputs[index]
+
+	if f.afterExecute != nil {
+		f.afterExecute()
+	}
+
+	return output, nil
 }
 
 // validPlan retorna um plano válido para os testes.
@@ -231,12 +238,10 @@ func TestOrchestratorApprovedOnSecondAttempt(t *testing.T) {
 		t.Fatalf("expected 2 history entries, got %d", len(result.History))
 	}
 
-	// Verifica se o Developer recebeu os arquivos anteriores.
 	if len(developer.inputs[1].Files) == 0 {
 		t.Fatal("expected previous files to be sent to developer")
 	}
 
-	// Verifica se o Developer recebeu o feedback da primeira revisão.
 	if developer.inputs[1].Review == nil {
 		t.Fatal("expected previous review to be sent to developer")
 	}
@@ -604,12 +609,51 @@ func TestOrchestratorCanceledContext(t *testing.T) {
 		t.Fatalf("expected context.Canceled, got %v", err)
 	}
 
-	if planner.calls != 1 {
-		t.Fatalf("expected planner to receive context, got %d calls", planner.calls)
+	if planner.calls != 0 {
+		t.Fatal("planner should not have been called")
 	}
 
 	if developer.calls != 0 {
 		t.Fatal("developer should not have been called")
+	}
+}
+
+func TestOrchestratorStopsWhenPlannerCancelsContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	planner := &fakeAgent{
+		name:    "planner",
+		outputs: []agent.AgentOutput{validPlan()},
+		afterExecute: func() {
+			cancel()
+		},
+	}
+
+	developer := &fakeAgent{name: "developer"}
+	reviewer := &fakeAgent{name: "reviewer"}
+
+	orchestrator := NewOrchestrator(planner, developer, reviewer)
+
+	_, err := orchestrator.Run(
+		ctx,
+		domain.Task{Title: "Test task"},
+	)
+
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+
+	if planner.calls != 1 {
+		t.Fatalf("expected planner to be called once, got %d", planner.calls)
+	}
+
+	if developer.calls != 0 {
+		t.Fatal("developer should not have been called after cancellation")
+	}
+
+	if reviewer.calls != 0 {
+		t.Fatal("reviewer should not have been called after cancellation")
 	}
 }
 

@@ -18,9 +18,13 @@ type Orchestrator struct {
 	reviewer  agent.Agent
 }
 
-type FileChange struct {
-	Path   string
-	Status string
+type Result struct {
+	Plan     *domain.ImplementationPlan
+	Files    []domain.GeneratedFile
+	Review   *agent.ReviewResult
+	Attempts int
+	Approved bool
+	History  []AttemptResult
 }
 
 type AttemptResult struct {
@@ -32,13 +36,9 @@ type AttemptResult struct {
 	Changes    []FileChange
 }
 
-type Result struct {
-	Plan     *domain.ImplementationPlan
-	Files    []domain.GeneratedFile
-	Review   *agent.ReviewResult
-	Attempts int
-	Approved bool
-	History  []AttemptResult
+type FileChange struct {
+	Path   string
+	Status string
 }
 
 func NewOrchestrator(
@@ -57,187 +57,197 @@ func (o *Orchestrator) Run(
 	ctx context.Context,
 	task domain.Task,
 ) (Result, error) {
+	var result Result
 
+	// Verifica se todas as dependências foram configuradas.
 	if o.planner == nil || o.developer == nil || o.reviewer == nil {
-		return Result{}, fmt.Errorf(
-			"orchestrator: missing agent dependency",
-		)
+		return result, fmt.Errorf("orchestrator dependencies cannot be nil")
 	}
 
-	// 1. Planejamento
+	// Verifica se a execução já foi cancelada.
+	if err := checkContext(ctx); err != nil {
+		return result, err
+	}
+
+	// -------------------------------------------------------------------------
+	// PLANNER
+	// -------------------------------------------------------------------------
+
+	fmt.Println("\n========== PLANNER ==========")
+
 	planOutput, err := o.planner.Execute(ctx, agent.AgentInput{
 		Task: task,
 	})
+
+	// Verifica o contexto imediatamente após a execução do Planner.
+	if ctxErr := checkContext(ctx); ctxErr != nil {
+		return result, ctxErr
+	}
+
 	if err != nil {
-		return Result{}, fmt.Errorf(
-			"planner execution failed: %w",
-			err,
-		)
+		return result, fmt.Errorf("planner execution failed: %w", err)
 	}
 
 	if planOutput.Plan == nil {
-		return Result{}, fmt.Errorf(
-			"planner returned an incomplete plan",
-		)
+		return result, fmt.Errorf("planner returned an incomplete plan")
 	}
 
-	result := Result{
-		Plan: planOutput.Plan,
-	}
+	result.Plan = planOutput.Plan
 
 	var previousFiles []domain.GeneratedFile
 	var previousReview *agent.ReviewResult
 
-	// 2. Implementação e revisão
+	// -------------------------------------------------------------------------
+	// DEVELOPER + REVIEWER
+	// -------------------------------------------------------------------------
+
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		// Não inicia uma nova tentativa se o contexto foi cancelado.
+		if err := checkContext(ctx); err != nil {
+			return result, err
+		}
 
-		result.Attempts = attempt
+		fmt.Printf("\n========== TENTATIVA %d/%d ==========\n", attempt, maxAttempts)
 
-		fmt.Printf(
-			"\n========== TENTATIVA %d/%d ==========\n",
-			attempt,
-			maxAttempts,
-		)
+		// ---------------------------------------------------------------------
+		// DEVELOPER
+		// ---------------------------------------------------------------------
 
-		// Developer
-		fmt.Println("\n[DEVELOPER]")
-		fmt.Println("Gerando implementação...")
+		fmt.Println("\n========== DEVELOPER ==========")
 
-		developerOutput, err := o.developer.Execute(
-			ctx,
-			agent.AgentInput{
-				Task:   task,
-				Plan:   result.Plan,
-				Files:  previousFiles,
-				Review: previousReview,
-			},
-		)
+		developerOutput, err := o.developer.Execute(ctx, agent.AgentInput{
+			Task:   task,
+			Plan:   result.Plan,
+			Files:  previousFiles,
+			Review: previousReview,
+		})
+
+		// Verifica o contexto depois da execução do Developer.
+		if ctxErr := checkContext(ctx); ctxErr != nil {
+			return result, ctxErr
+		}
+
 		if err != nil {
-			return result, fmt.Errorf(
-				"developer execution failed on attempt %d: %w",
-				attempt,
-				err,
-			)
+			return result, fmt.Errorf("developer execution failed: %w", err)
 		}
 
 		if len(developerOutput.Files) == 0 {
-			return result, fmt.Errorf(
-				"developer returned no files on attempt %d",
-				attempt,
-			)
+			return result, fmt.Errorf("developer returned no files")
 		}
 
-		fmt.Printf(
-			"Arquivos gerados: %d\n",
-			len(developerOutput.Files),
-		)
+		// ---------------------------------------------------------------------
+		// REVIEWER
+		// ---------------------------------------------------------------------
 
-		// Reviewer
-		fmt.Println("\n[REVIEWER]")
-		fmt.Println("Analisando implementação...")
+		// Verifica novamente antes de iniciar o Reviewer.
+		if err := checkContext(ctx); err != nil {
+			return result, err
+		}
 
-		reviewerOutput, err := o.reviewer.Execute(
-			ctx,
-			agent.AgentInput{
-				Task:  task,
-				Plan:  result.Plan,
-				Files: developerOutput.Files,
-			},
-		)
+		fmt.Println("\n========== REVIEWER ==========")
+
+		reviewerOutput, err := o.reviewer.Execute(ctx, agent.AgentInput{
+			Task:  task,
+			Plan:  result.Plan,
+			Files: developerOutput.Files,
+		})
+
+		// Verifica o contexto depois da execução do Reviewer.
+		if ctxErr := checkContext(ctx); ctxErr != nil {
+			return result, ctxErr
+		}
+
 		if err != nil {
-			return result, fmt.Errorf(
-				"reviewer execution failed on attempt %d: %w",
-				attempt,
-				err,
-			)
+			return result, fmt.Errorf("reviewer execution failed: %w", err)
 		}
 
 		if reviewerOutput.Review == nil {
-			return result, fmt.Errorf(
-				"reviewer returned no review on attempt %d",
-				attempt,
-			)
+			return result, fmt.Errorf("reviewer returned no review result")
 		}
 
-		// Atualiza o resultado
+		// ---------------------------------------------------------------------
+		// RESULTADO DA TENTATIVA
+		// ---------------------------------------------------------------------
+
+		review := reviewerOutput.Review
+
+		changes := compareFiles(previousFiles, developerOutput.Files)
+
 		result.Files = developerOutput.Files
-		result.Review = reviewerOutput.Review
-		result.Approved = reviewerOutput.Review.Approved
+		result.Review = review
+		result.Attempts = attempt
+		result.Approved = review.Approved
 
-		changes := compareFiles(
-			previousFiles,
-			developerOutput.Files,
-		)
+		attemptResult := AttemptResult{
+			Number:     attempt,
+			FilesCount: len(developerOutput.Files),
+			Approved:   review.Approved,
+			Findings:   review.Findings,
+			Summary:    review.Summary,
+			Changes:    changes,
+		}
 
-		result.History = append(
-			result.History,
-			AttemptResult{
-				Number:     attempt,
-				FilesCount: len(developerOutput.Files),
-				Approved:   reviewerOutput.Review.Approved,
-				Findings: append(
-					[]string(nil),
-					reviewerOutput.Review.Findings...,
-				),
-				Summary: reviewerOutput.Review.Summary,
-				Changes: changes,
-			},
-		)
+		result.History = append(result.History, attemptResult)
 
-		fmt.Printf(
-			"Aprovado: %t\n",
-			result.Approved,
-		)
+		fmt.Printf("\nArquivos gerados: %d\n", len(developerOutput.Files))
+		fmt.Printf("Arquivos alterados: %d\n", len(changes))
+		fmt.Printf("Aprovado: %t\n", review.Approved)
+		fmt.Printf("Problemas encontrados: %d\n", len(review.Findings))
 
-		fmt.Printf(
-			"Problemas encontrados: %d\n",
-			len(reviewerOutput.Review.Findings),
-		)
-
-		// Código aprovado: encerra o fluxo
-		if result.Approved {
+		if review.Approved {
 			fmt.Println("\nImplementação aprovada!")
 			return result, nil
 		}
 
-		// Guarda os dados para a próxima correção
-		previousFiles = developerOutput.Files
-		previousReview = reviewerOutput.Review
+		fmt.Println("\nImplementação reprovada. Preparando nova tentativa...")
 
-		fmt.Println("\nImplementação reprovada.")
+		// Guarda os arquivos e o feedback para a próxima execução do Developer.
+		previousFiles = developerOutput.Files
+		previousReview = review
 	}
 
-	// Limite de tentativas atingido
-	fmt.Println("\nLimite de tentativas atingido.")
+	fmt.Printf(
+		"\nLimite de %d tentativas atingido. Implementação não aprovada.\n",
+		maxAttempts,
+	)
 
 	return result, nil
 }
 
+// checkContext centraliza a verificação de cancelamento.
+func checkContext(ctx context.Context) error {
+	if ctx == nil {
+		return fmt.Errorf("workflow context cannot be nil")
+	}
+
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("workflow canceled: %w", err)
+	}
+
+	return nil
+}
+
+// compareFiles compara os arquivos da implementação anterior com a atual.
 func compareFiles(
 	previous []domain.GeneratedFile,
 	current []domain.GeneratedFile,
 ) []FileChange {
-
-	previousMap := make(map[string]domain.GeneratedFile)
-	currentMap := make(map[string]domain.GeneratedFile)
-
-	normalizePath := func(filePath string) string {
-		return path.Clean(
-			strings.ReplaceAll(filePath, "\\", "/"),
-		)
-	}
+	previousMap := make(map[string]domain.GeneratedFile, len(previous))
+	currentMap := make(map[string]domain.GeneratedFile, len(current))
 
 	for _, file := range previous {
-		previousMap[normalizePath(file.Path)] = file
+		key := normalizePath(file.Path)
+		previousMap[key] = file
 	}
 
 	for _, file := range current {
-		currentMap[normalizePath(file.Path)] = file
+		key := normalizePath(file.Path)
+		currentMap[key] = file
 	}
 
 	var changes []FileChange
 
-	// Identifica arquivos criados, modificados e inalterados.
+	// Identifica arquivos criados, modificados ou inalterados.
 	for _, file := range current {
 		key := normalizePath(file.Path)
 
@@ -278,4 +288,9 @@ func compareFiles(
 	}
 
 	return changes
+}
+
+// normalizePath padroniza os caminhos para comparação.
+func normalizePath(filePath string) string {
+	return path.Clean(strings.ReplaceAll(filePath, "\\", "/"))
 }
