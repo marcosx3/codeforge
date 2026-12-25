@@ -2,7 +2,11 @@ package orchestrator
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
+	"log"
+	"os"
 	"path"
 	"strings"
 
@@ -16,9 +20,11 @@ type Orchestrator struct {
 	planner   agent.Agent
 	developer agent.Agent
 	reviewer  agent.Agent
+	logger    *log.Logger
 }
 
 type Result struct {
+	Workflow domain.Workflow
 	Plan     *domain.ImplementationPlan
 	Files    []domain.GeneratedFile
 	Review   *agent.ReviewResult
@@ -41,15 +47,42 @@ type FileChange struct {
 	Status string
 }
 
+// NewOrchestrator mantém compatibilidade com o código existente.
 func NewOrchestrator(
 	planner agent.Agent,
 	developer agent.Agent,
 	reviewer agent.Agent,
 ) *Orchestrator {
+	logger := log.New(
+		os.Stdout,
+		"[CODEFORGE] ",
+		log.Ldate|log.Ltime,
+	)
+
+	return NewOrchestratorWithLogger(
+		planner,
+		developer,
+		reviewer,
+		logger,
+	)
+}
+
+// NewOrchestratorWithLogger permite injetar um logger personalizado.
+func NewOrchestratorWithLogger(
+	planner agent.Agent,
+	developer agent.Agent,
+	reviewer agent.Agent,
+	logger *log.Logger,
+) *Orchestrator {
+	if logger == nil {
+		logger = log.New(io.Discard, "", 0)
+	}
+
 	return &Orchestrator{
 		planner:   planner,
 		developer: developer,
 		reviewer:  reviewer,
+		logger:    logger,
 	}
 }
 
@@ -59,40 +92,66 @@ func (o *Orchestrator) Run(
 ) (Result, error) {
 	var result Result
 
-	// Verifica se todas as dependências foram configuradas.
-	if o.planner == nil || o.developer == nil || o.reviewer == nil {
-		return result, fmt.Errorf("orchestrator dependencies cannot be nil")
+	workflow, err := domain.NewWorkflow(task)
+	if err != nil {
+		return result, fmt.Errorf("create workflow: %w", err)
 	}
 
-	// Verifica se a execução já foi cancelada.
-	if err := checkContext(ctx); err != nil {
+	result.Workflow = workflow
+	result.Workflow.Task.Status = domain.TaskRunning
+
+	if o.planner == nil || o.developer == nil || o.reviewer == nil {
+		err := fmt.Errorf("orchestrator dependencies cannot be nil")
+		markWorkflowFailure(&result, err)
 		return result, err
 	}
+
+	if err := checkContext(ctx); err != nil {
+		markWorkflowFailure(&result, err)
+		return result, err
+	}
+
+	o.logger.Printf(
+		"Workflow iniciado | ID: %s | Tarefa: %s",
+		result.Workflow.ID,
+		task.Title,
+	)
 
 	// -------------------------------------------------------------------------
 	// PLANNER
 	// -------------------------------------------------------------------------
 
-	fmt.Println("\n========== PLANNER ==========")
+	result.Workflow.SetStatus(domain.WorkflowPlanning)
+
+	o.logger.Println("Etapa: PLANNING")
 
 	planOutput, err := o.planner.Execute(ctx, agent.AgentInput{
 		Task: task,
 	})
 
-	// Verifica o contexto imediatamente após a execução do Planner.
 	if ctxErr := checkContext(ctx); ctxErr != nil {
+		markWorkflowFailure(&result, ctxErr)
+		o.logFailure(result.Workflow, ctxErr)
 		return result, ctxErr
 	}
 
 	if err != nil {
-		return result, fmt.Errorf("planner execution failed: %w", err)
+		err = fmt.Errorf("planner execution failed: %w", err)
+		markWorkflowFailure(&result, err)
+		o.logFailure(result.Workflow, err)
+		return result, err
 	}
 
 	if planOutput.Plan == nil {
-		return result, fmt.Errorf("planner returned an incomplete plan")
+		err := fmt.Errorf("planner returned an incomplete plan")
+		markWorkflowFailure(&result, err)
+		o.logFailure(result.Workflow, err)
+		return result, err
 	}
 
 	result.Plan = planOutput.Plan
+
+	o.logger.Println("Planner concluiu o planejamento.")
 
 	var previousFiles []domain.GeneratedFile
 	var previousReview *agent.ReviewResult
@@ -102,18 +161,28 @@ func (o *Orchestrator) Run(
 	// -------------------------------------------------------------------------
 
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
-		// Não inicia uma nova tentativa se o contexto foi cancelado.
 		if err := checkContext(ctx); err != nil {
+			markWorkflowFailure(&result, err)
+			o.logFailure(result.Workflow, err)
 			return result, err
 		}
 
-		fmt.Printf("\n========== TENTATIVA %d/%d ==========\n", attempt, maxAttempts)
+		result.Workflow.Attempts = attempt
+		result.Attempts = attempt
+
+		o.logger.Printf(
+			"========== TENTATIVA %d/%d ==========",
+			attempt,
+			maxAttempts,
+		)
 
 		// ---------------------------------------------------------------------
 		// DEVELOPER
 		// ---------------------------------------------------------------------
 
-		fmt.Println("\n========== DEVELOPER ==========")
+		result.Workflow.SetStatus(domain.WorkflowDeveloping)
+
+		o.logger.Println("Etapa: DEVELOPING")
 
 		developerOutput, err := o.developer.Execute(ctx, agent.AgentInput{
 			Task:   task,
@@ -122,29 +191,39 @@ func (o *Orchestrator) Run(
 			Review: previousReview,
 		})
 
-		// Verifica o contexto depois da execução do Developer.
 		if ctxErr := checkContext(ctx); ctxErr != nil {
+			markWorkflowFailure(&result, ctxErr)
+			o.logFailure(result.Workflow, ctxErr)
 			return result, ctxErr
 		}
 
 		if err != nil {
-			return result, fmt.Errorf("developer execution failed: %w", err)
+			err = fmt.Errorf("developer execution failed: %w", err)
+			markWorkflowFailure(&result, err)
+			o.logFailure(result.Workflow, err)
+			return result, err
 		}
 
 		if len(developerOutput.Files) == 0 {
-			return result, fmt.Errorf("developer returned no files")
+			err := fmt.Errorf("developer returned no files")
+			markWorkflowFailure(&result, err)
+			o.logFailure(result.Workflow, err)
+			return result, err
 		}
 
 		// ---------------------------------------------------------------------
 		// REVIEWER
 		// ---------------------------------------------------------------------
 
-		// Verifica novamente antes de iniciar o Reviewer.
 		if err := checkContext(ctx); err != nil {
+			markWorkflowFailure(&result, err)
+			o.logFailure(result.Workflow, err)
 			return result, err
 		}
 
-		fmt.Println("\n========== REVIEWER ==========")
+		result.Workflow.SetStatus(domain.WorkflowReviewing)
+
+		o.logger.Println("Etapa: REVIEWING")
 
 		reviewerOutput, err := o.reviewer.Execute(ctx, agent.AgentInput{
 			Task:  task,
@@ -152,17 +231,24 @@ func (o *Orchestrator) Run(
 			Files: developerOutput.Files,
 		})
 
-		// Verifica o contexto depois da execução do Reviewer.
 		if ctxErr := checkContext(ctx); ctxErr != nil {
+			markWorkflowFailure(&result, ctxErr)
+			o.logFailure(result.Workflow, ctxErr)
 			return result, ctxErr
 		}
 
 		if err != nil {
-			return result, fmt.Errorf("reviewer execution failed: %w", err)
+			err = fmt.Errorf("reviewer execution failed: %w", err)
+			markWorkflowFailure(&result, err)
+			o.logFailure(result.Workflow, err)
+			return result, err
 		}
 
 		if reviewerOutput.Review == nil {
-			return result, fmt.Errorf("reviewer returned no review result")
+			err := fmt.Errorf("reviewer returned no review result")
+			markWorkflowFailure(&result, err)
+			o.logFailure(result.Workflow, err)
+			return result, err
 		}
 
 		// ---------------------------------------------------------------------
@@ -175,7 +261,6 @@ func (o *Orchestrator) Run(
 
 		result.Files = developerOutput.Files
 		result.Review = review
-		result.Attempts = attempt
 		result.Approved = review.Approved
 
 		attemptResult := AttemptResult{
@@ -189,29 +274,50 @@ func (o *Orchestrator) Run(
 
 		result.History = append(result.History, attemptResult)
 
-		fmt.Printf("\nArquivos gerados: %d\n", len(developerOutput.Files))
-		fmt.Printf("Arquivos alterados: %d\n", len(changes))
-		fmt.Printf("Aprovado: %t\n", review.Approved)
-		fmt.Printf("Problemas encontrados: %d\n", len(review.Findings))
+		o.logger.Printf("Arquivos gerados: %d", len(developerOutput.Files))
+		o.logger.Printf("Alterações identificadas: %d", len(changes))
+		o.logger.Printf("Aprovado pelo Reviewer: %t", review.Approved)
+		o.logger.Printf("Problemas encontrados: %d", len(review.Findings))
 
 		if review.Approved {
-			fmt.Println("\nImplementação aprovada!")
+			result.Workflow.SetStatus(domain.WorkflowAwaitingApproval)
+
+			o.logger.Println("Implementação aprovada pelo Reviewer.")
+			o.logger.Println("Workflow aguardando aprovação humana.")
+
 			return result, nil
 		}
 
-		fmt.Println("\nImplementação reprovada. Preparando nova tentativa...")
+		o.logger.Println("Implementação reprovada. Preparando nova tentativa.")
 
-		// Guarda os arquivos e o feedback para a próxima execução do Developer.
 		previousFiles = developerOutput.Files
 		previousReview = review
 	}
 
-	fmt.Printf(
-		"\nLimite de %d tentativas atingido. Implementação não aprovada.\n",
+	err = fmt.Errorf("maximum number of attempts (%d) reached", maxAttempts)
+
+	markWorkflowFailure(&result, err)
+
+	o.logger.Printf(
+		"Limite de %d tentativas atingido. Workflow reprovado.",
 		maxAttempts,
 	)
 
+	// O workflow terminou sem aprovação, mas não ocorreu erro operacional.
 	return result, nil
+}
+
+// logFailure registra uma falha do workflow.
+func (o *Orchestrator) logFailure(
+	workflow domain.Workflow,
+	err error,
+) {
+	o.logger.Printf(
+		"Workflow finalizado com estado %s | ID: %s | Erro: %v",
+		workflow.Status,
+		workflow.ID,
+		err,
+	)
 }
 
 // checkContext centraliza a verificação de cancelamento.
@@ -225,6 +331,18 @@ func checkContext(ctx context.Context) error {
 	}
 
 	return nil
+}
+
+// markWorkflowFailure atualiza o estado final conforme o tipo de erro.
+func markWorkflowFailure(result *Result, err error) {
+	if errors.Is(err, context.Canceled) ||
+		errors.Is(err, context.DeadlineExceeded) {
+		result.Workflow.SetStatus(domain.WorkflowCanceled)
+	} else {
+		result.Workflow.SetStatus(domain.WorkflowFailed)
+	}
+
+	result.Workflow.Task.Status = domain.TaskFailed
 }
 
 // compareFiles compara os arquivos da implementação anterior com a atual.
@@ -247,7 +365,6 @@ func compareFiles(
 
 	var changes []FileChange
 
-	// Identifica arquivos criados, modificados ou inalterados.
 	for _, file := range current {
 		key := normalizePath(file.Path)
 
@@ -275,7 +392,6 @@ func compareFiles(
 		})
 	}
 
-	// Identifica arquivos removidos.
 	for _, file := range previous {
 		key := normalizePath(file.Path)
 
